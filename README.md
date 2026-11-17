@@ -66,3 +66,4 @@ kernel.run_js("examples/js_app/main.js")?;
 
 *Language workers supports inline code*
 JS worker run time is not full complete at this time.
+Maybe i add **napi** for rs-ts in future
