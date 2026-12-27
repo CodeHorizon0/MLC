@@ -1,42 +1,29 @@
-use std::io;
-use std::path::PathBuf;
-
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum KernelError {
-    #[error("I/O error: {0}")]
-    Io(#[from] io::Error),
-
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-
-    #[error("Python error: {0}")]
-    Python(String),
-
-    #[error("Lua error: {0}")]
-    Lua(String),
-
-    #[error("JS error: {0}")]
-    Js(String),
-
-    #[error("unsupported language: {0}")]
-    UnsupportedLanguage(String),
-
-    #[error("failed to resolve entry path {path:?}")]
-    EntryPathNotFound { path: PathBuf },
-
-    #[error("failed to resolve module {module:?} from {from:?}")]
-    ModuleNotFound { module: String, from: PathBuf },
-
-    #[error("worker channel closed")]
-    WorkerClosed,
-
-    #[error("worker failed to initialize: {0}")]
-    WorkerInit(String),
-
-    #[error("invalid script input: {0}")]
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid request: {0}")]
     InvalidInput(String),
+    #[error("disabled language: {0}")]
+    Disabled(&'static str),
+    #[error("access denied: {0}")]
+    Denied(String),
+    #[error("all execution slots are busy")]
+    Busy,
+    #[error("limit exceeded: {0}")]
+    Limit(&'static str),
+    #[error("execution timed out")]
+    Timeout,
+    #[error("sandbox initialization failed: {0}")]
+    Sandbox(String),
+    #[error("{0} execution failed ({1}): {2}")]
+    Runtime(&'static str, String, String),
+    #[error("invalid worker message")]
+    Protocol,
 }
-
 pub type KernelResult<T> = Result<T, KernelError>;
+pub(crate) fn sandbox(e: impl std::fmt::Display) -> KernelError {
+    KernelError::Sandbox(e.to_string())
+}

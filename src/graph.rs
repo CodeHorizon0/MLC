@@ -1,380 +1,220 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
-use std::path::{Path, PathBuf};
+//! Only the supervisor can open files. The worker sees virtual names and UTF-8 bytes.
+use crate::{
+    KernelConfig, KernelError as E, KernelResult as Result, Language, RunRequest, ScriptInput,
+};
+use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
+use std::{
+    collections::BTreeMap,
+    io::{ErrorKind, Read},
+    path::{Component, Path, PathBuf},
+};
 
-use regex::Regex;
-use tempfile::NamedTempFile;
-
-use crate::config::{Language, ScriptInput};
-use crate::error::{KernelError, KernelResult};
-use crate::util::{canonical_if_possible, normalize_abs, path_exists, path_to_module_name, resolve_module_file, unique_push, write_string};
-
-#[derive(Debug)]
-pub struct DependencyGraph {
-    pub language: Language,
-    pub entry_path: PathBuf,
-    pub entry_module: Option<String>,
-    pub base_dir: PathBuf,
-    pub modules: BTreeMap<String, PathBuf>,
-    pub entry_is_code: bool,
-    #[allow(dead_code)]
-    temp_guard: Option<NamedTempFile>,
+fn denied() -> E {
+    E::Denied("invalid project path or file type".into())
 }
 
-impl DependencyGraph {
-    pub fn discovered_module_names(&self) -> Vec<String> {
-        self.modules.keys().cloned().collect()
-    }
-}
-
-
-fn resolve_entry_path(base_dir: &Path, path: &Path) -> KernelResult<PathBuf> {
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
+fn relative(path: &Path, base: &Path) -> Result<PathBuf> {
+    let s = path.to_str().ok_or_else(denied)?;
+    #[cfg(windows)]
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    let normalized = s.replace('\\', "/");
+    let p = Path::new(&normalized);
+    #[cfg(windows)]
+    let base = Path::new(
+        base.to_str()
+            .ok_or_else(denied)?
+            .trim_start_matches(r"\\?\"),
+    );
+    let p = if p.is_absolute() {
+        p.strip_prefix(base).map_err(|_| denied())?
     } else {
-        base_dir.join(path)
+        p
     };
-    Ok(canonical_if_possible(candidate)?)
-}
-
-pub fn build_graph(language: Language, input: ScriptInput, base_dir: &Path) -> KernelResult<DependencyGraph> {
-    match language {
-        Language::Python => build_python_graph(input, base_dir),
-        Language::Lua => build_lua_graph(input, base_dir),
-        Language::Js => build_js_graph(input, base_dir),
-    }
-}
-
-fn build_python_graph(input: ScriptInput, base_dir: &Path) -> KernelResult<DependencyGraph> {
-    let base_dir = normalize_abs(base_dir)?;
-    let (entry_path, entry_module, entry_is_code, owned_temp) = match input {
-        ScriptInput::Path(path) => {
-            let abs = resolve_entry_path(&base_dir, &path)?;
-            if !path_exists(&abs) {
-                return Err(KernelError::EntryPathNotFound { path: abs });
+    let mut result = PathBuf::new();
+    for component in p.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => {
+                check_name(name.to_str().ok_or_else(denied)?)?;
+                result.push(name);
             }
-            let module = path_to_module_name(&base_dir, &abs);
-            (abs, module, false, None)
+            _ => return Err(denied()),
         }
-        ScriptInput::Code(code) => {
-            let tmp = NamedTempFile::new_in(&base_dir)?;
-            write_string(tmp.path(), &code)?;
-            let abs = canonical_if_possible(tmp.path())?;
-            let module = path_to_module_name(&base_dir, &abs).or_else(|| Some("__kernel_entry__".to_string()));
-            (abs, module, true, Some(tmp))
-        }
-    };
+    }
+    Ok(result)
+}
+fn check_name(name: &str) -> Result<()> {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    if name.is_empty()
+        || name.len() > 255
+        || name.ends_with(['.', ' '])
+        || name.contains([':', '/', '\\', '?', '*', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "NUL" | "AUX" | "CONIN$" | "CONOUT$"
+        )
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.ends_with(char::is_numeric)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+fn descend(root: &Dir, path: &Path) -> Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for part in path.iter() {
+        dir = dir.open_dir_nofollow(part)?;
+    }
+    Ok(dir)
+}
 
-    let mut modules = BTreeMap::<String, PathBuf>::new();
-    let mut visited = BTreeSet::<PathBuf>::new();
-    let mut queue = VecDeque::<PathBuf>::new();
-    queue.push_back(entry_path.clone());
+pub(crate) struct Sources {
+    dir: Dir,
+    language: Language,
+    pub entry: String,
+    pub path: PathBuf,
+    remaining: usize,
+    max_modules: usize,
+    requests: usize,
+    allow_modules: bool,
+    cache: BTreeMap<String, String>,
+}
 
-    while let Some(file) = queue.pop_front() {
-        let file = canonical_if_possible(&file)?;
-        if !visited.insert(file.clone()) {
-            continue;
-        }
-
-        let module_name = path_to_module_name(&base_dir, &file).unwrap_or_else(|| {
-            file.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("module")
-                .to_string()
-        });
-        unique_push(&mut modules, module_name.clone(), file.clone());
-
-        let source = fs::read_to_string(&file)?;
-        for imported in python_imports_from_source(&source) {
-            let local_candidates = resolve_python_import_candidates(&file, &base_dir, &module_name, &imported);
-            for candidate in local_candidates {
-                if candidate.exists() {
-                    queue.push_back(candidate);
-                    break;
+impl Sources {
+    pub fn new(root: &Dir, config: &KernelConfig, request: RunRequest) -> Result<Self> {
+        let language = request.language;
+        let work = relative(
+            request.working_dir.as_deref().unwrap_or(Path::new(".")),
+            &config.base_dir,
+        )?;
+        let base = config.base_dir.join(&work);
+        let (mut folder, entry, code) = match request.input {
+            ScriptInput::Code(code) => (
+                work,
+                format!("__inline__.{}", language.extension()),
+                Some(code),
+            ),
+            ScriptInput::Path(file) => {
+                let path = relative(&file, &base)?;
+                if Language::from_path(&path) != Some(language) {
+                    return Err(E::InvalidInput("wrong script extension".into()));
                 }
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(denied)?;
+                (
+                    work.join(path.parent().ok_or_else(denied)?),
+                    name.to_owned(),
+                    None,
+                )
             }
+        };
+        let dir = descend(root, &folder)?;
+        folder.push(&entry);
+        let path = if code.is_some() {
+            PathBuf::from(&entry)
+        } else {
+            config.base_dir.join(folder)
+        };
+        let mut sources = Self {
+            dir,
+            language,
+            entry: entry.clone(),
+            path,
+            remaining: config.max_source_bytes,
+            max_modules: config.max_modules,
+            requests: 0,
+            allow_modules: code.is_none() || config.allow_inline_modules,
+            cache: BTreeMap::new(),
+        };
+        if let Some(code) = code {
+            sources.insert(&entry, code)?;
+        } else if sources.get(&entry)?.is_none() {
+            return Err(E::Io(std::io::Error::from(ErrorKind::NotFound)));
         }
+        Ok(sources)
     }
-
-    Ok(DependencyGraph {
-        language: Language::Python,
-        entry_path,
-        entry_module,
-        base_dir,
-        modules,
-        entry_is_code,
-        temp_guard: owned_temp,
-    })
-}
-
-fn build_js_graph(input: ScriptInput, base_dir: &Path) -> KernelResult<DependencyGraph> {
-    let base_dir = normalize_abs(base_dir)?;
-    let (entry_path, entry_module, entry_is_code, owned_temp) = match input {
-        ScriptInput::Path(path) => {
-            let abs = resolve_entry_path(&base_dir, &path)?;
-            if !path_exists(&abs) {
-                return Err(KernelError::EntryPathNotFound { path: abs });
-            }
-            let module = path_to_module_name(&base_dir, &abs);
-            (abs, module, false, None)
+    fn insert(&mut self, name: &str, code: String) -> Result<()> {
+        if self.cache.len() >= self.max_modules {
+            return Err(E::Limit("modules"));
         }
-        ScriptInput::Code(code) => {
-            let tmp = NamedTempFile::new_in(&base_dir)?;
-            write_string(tmp.path(), &code)?;
-            let abs = canonical_if_possible(tmp.path())?;
-            let module = Some("__kernel_entry__".to_string());
-            (abs, module, true, Some(tmp))
+        if code.contains('\0') {
+            return Err(E::InvalidInput("NUL in source".into()));
         }
-    };
-
-    let mut modules = BTreeMap::new();
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    queue.push_back(entry_path.clone());
-
-    while let Some(file) = queue.pop_front() {
-        let file = canonical_if_possible(&file)?;
-        if !visited.insert(file.clone()) {
-            continue;
+        self.remaining = self
+            .remaining
+            .checked_sub(code.len())
+            .ok_or(E::Limit("source bytes"))?;
+        self.cache.insert(name.into(), code);
+        Ok(())
+    }
+    pub fn entry_code(&self) -> &str {
+        &self.cache[&self.entry]
+    }
+    pub fn names(&self) -> Vec<String> {
+        self.cache.keys().cloned().collect()
+    }
+    pub fn get(&mut self, name: &str) -> Result<Option<&str>> {
+        if !self.allow_modules {
+            return Ok(None);
         }
-        let name = path_to_module_name(&base_dir, &file).unwrap_or_else(|| file.file_stem().unwrap().to_string_lossy().to_string());
-        unique_push(&mut modules, name, file.clone());
-        let source = fs::read_to_string(&file)?;
-        for imported in js_imports_from_source(&source) {
-            for candidate in resolve_js_import_candidates(&file, &imported) {
-                if candidate.exists() {
-                    queue.push_back(candidate);
-                    break;
+        self.requests += 1;
+        if self.requests > self.max_modules * 8 + 32 {
+            return Err(E::Limit("module requests"));
+        }
+        if name.len() > 1024 || name.split('/').count() > 32 {
+            return Err(denied());
+        }
+        for part in name.split('/') {
+            check_name(part)?;
+        }
+        let kind = Language::from_path(name).ok_or_else(denied)?;
+        if kind != self.language && !(self.language == Language::Ts && kind == Language::Js) {
+            return Err(denied());
+        }
+        if !self.cache.contains_key(name) {
+            match self.read(Path::new(name)) {
+                Ok(code) => self.insert(name, code)?,
+                Err(E::Io(e))
+                    if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    return Ok(None);
                 }
+                Err(e) => return Err(e),
             }
         }
+        Ok(self.cache.get(name).map(String::as_str))
     }
-
-    Ok(DependencyGraph {
-        language: Language::Js,
-        entry_path,
-        entry_module,
-        base_dir,
-        modules,
-        entry_is_code,
-        temp_guard: owned_temp,
-    })
-}
-
-fn js_imports_from_source(source: &str) -> Vec<String> {
-    let re = Regex::new(r#"(?:import\s+.*?from\s+['\"](.+?)['\"]|require\(['\"](.+?)['\"]\))"#).unwrap();
-    re.captures_iter(source).filter_map(|c| c.get(1).or_else(|| c.get(2)).map(|v| v.as_str().to_string())).collect()
-}
-
-fn resolve_js_import_candidates(file: &Path, module: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let path = if module.starts_with("./") || module.starts_with("../") {
-        file.parent().unwrap_or(Path::new(".")).join(module)
-    } else {
-        PathBuf::from(module)
-    };
-    out.push(path.clone());
-    out.push(path.with_extension("js"));
-    out.push(path.join("index.js"));
-    out
-}
-
-fn build_lua_graph(input: ScriptInput, base_dir: &Path) -> KernelResult<DependencyGraph> {
-    let base_dir = normalize_abs(base_dir)?;
-    let (entry_path, entry_module, entry_is_code, owned_temp) = match input {
-        ScriptInput::Path(path) => {
-            let abs = resolve_entry_path(&base_dir, &path)?;
-            if !path_exists(&abs) {
-                return Err(KernelError::EntryPathNotFound { path: abs });
-            }
-            let module = path_to_module_name(&base_dir, &abs);
-            (abs, module, false, None)
+    fn read(&self, path: &Path) -> Result<String> {
+        let dir = descend(&self.dir, path.parent().ok_or_else(denied)?)?;
+        let name = path.file_name().ok_or_else(denied)?;
+        if !dir.symlink_metadata(name)?.is_file() {
+            return Err(denied());
         }
-        ScriptInput::Code(code) => {
-            let tmp = NamedTempFile::new_in(&base_dir)?;
-            write_string(tmp.path(), &code)?;
-            let abs = canonical_if_possible(tmp.path())?;
-            let module = path_to_module_name(&base_dir, &abs).or_else(|| Some("__kernel_entry__".to_string()));
-            (abs, module, true, Some(tmp))
+        let mut opts = OpenOptions::new();
+        opts.read(true).follow(FollowSymlinks::No);
+        #[cfg(target_os = "linux")]
+        cap_fs_ext::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK | libc::O_NOCTTY);
+        let file = dir.open_with(name, &opts)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(denied());
         }
-    };
-
-    let mut modules = BTreeMap::<String, PathBuf>::new();
-    let mut visited = BTreeSet::<PathBuf>::new();
-    let mut queue = VecDeque::<PathBuf>::new();
-    queue.push_back(entry_path.clone());
-
-    while let Some(file) = queue.pop_front() {
-        let file = canonical_if_possible(&file)?;
-        if !visited.insert(file.clone()) {
-            continue;
+        if meta.len() > self.remaining as u64 {
+            return Err(E::Limit("source bytes"));
         }
-
-        let source = fs::read_to_string(&file)?;
-        let module_name = path_to_module_name(&base_dir, &file).unwrap_or_else(|| {
-            file.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("module")
-                .to_string()
-        });
-        unique_push(&mut modules, module_name.clone(), file.clone());
-
-        for imported in lua_imports_from_source(&source) {
-            let local_candidates = resolve_lua_import_candidates(&file, &base_dir, &imported);
-            for candidate in local_candidates {
-                if candidate.exists() {
-                    queue.push_back(candidate);
-                    break;
-                }
-            }
-        }
+        let mut code = String::new();
+        file.take(self.remaining as u64 + 1)
+            .read_to_string(&mut code)?;
+        Ok(code)
     }
-
-    Ok(DependencyGraph {
-        language: Language::Lua,
-        entry_path,
-        entry_module,
-        base_dir,
-        modules,
-        entry_is_code,
-        temp_guard: owned_temp,
-    })
-}
-
-fn python_imports_from_source(source: &str) -> Vec<String> {
-    let import_re = Regex::new(r"^\s*import\s+(.+)$").unwrap();
-    let from_re = Regex::new(r"^\s*from\s+([\.\w]+)\s+import\s+(.+)$").unwrap();
-    let mut out = Vec::new();
-
-    for raw_line in source.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(caps) = import_re.captures(line) {
-            let list = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            for item in list.split(',') {
-                let root = item.trim().split_whitespace().next().unwrap_or("");
-                if !root.is_empty() {
-                    out.push(root.to_string());
-                }
-            }
-            continue;
-        }
-
-        if let Some(caps) = from_re.captures(line) {
-            let base = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let imports = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            out.push(base.to_string());
-            for item in imports.split(',') {
-                let name = item.trim().split_whitespace().next().unwrap_or("");
-                if !name.is_empty() {
-                    let mut combined = base.to_string();
-                    if !combined.ends_with('.') && !combined.is_empty() {
-                        combined.push('.');
-                    }
-                    combined.push_str(name);
-                    out.push(combined);
-                }
-            }
-        }
-    }
-
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn lua_imports_from_source(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let require_re = Regex::new(r#"require\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"#).unwrap();
-    let require_re_alt = Regex::new(r#"require\s+['\"]([^'\"]+)['\"]"#).unwrap();
-
-    for caps in require_re.captures_iter(source) {
-        if let Some(m) = caps.get(1) {
-            out.push(m.as_str().to_string());
-        }
-    }
-    for caps in require_re_alt.captures_iter(source) {
-        if let Some(m) = caps.get(1) {
-            out.push(m.as_str().to_string());
-        }
-    }
-
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn resolve_python_import_candidates(file: &Path, base_dir: &Path, current_module: &str, imported: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let current_dir = file.parent().unwrap_or(base_dir);
-
-    if imported.starts_with('.') {
-        let mut dots = 0usize;
-        for ch in imported.chars() {
-            if ch == '.' {
-                dots += 1;
-            } else {
-                break;
-            }
-        }
-        let remainder = imported[dots..].trim_start_matches('.');
-        let mut prefix_parts: Vec<&str> = current_module.split('.').collect();
-        if !prefix_parts.is_empty() {
-            prefix_parts.pop();
-        }
-        for _ in 1..dots {
-            if !prefix_parts.is_empty() {
-                prefix_parts.pop();
-            }
-        }
-        let mut resolved = prefix_parts.join(".");
-        if !remainder.is_empty() {
-            if !resolved.is_empty() {
-                resolved.push('.');
-            }
-            resolved.push_str(remainder);
-        }
-        out.extend(resolve_python_by_name(base_dir, current_dir, &resolved));
-        return out;
-    }
-
-    out.extend(resolve_python_by_name(base_dir, current_dir, imported));
-    out
-}
-
-fn resolve_python_by_name(base_dir: &Path, current_dir: &Path, module_name: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if module_name.is_empty() {
-        return out;
-    }
-
-    let roots = [current_dir.to_path_buf(), base_dir.to_path_buf()];
-    for root in roots {
-        if let Some(path) = resolve_module_file(&root, module_name, ".py") {
-            out.push(path);
-        }
-    }
-
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn resolve_lua_import_candidates(file: &Path, base_dir: &Path, module_name: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let current_dir = file.parent().unwrap_or(base_dir);
-    let roots = [current_dir.to_path_buf(), base_dir.to_path_buf()];
-
-    for root in roots {
-        if let Some(path) = resolve_module_file(&root, module_name, ".lua") {
-            out.push(path);
-        }
-    }
-
-    out.sort();
-    out.dedup();
-    out
 }

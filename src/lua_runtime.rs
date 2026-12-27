@@ -1,205 +1,88 @@
-use std::collections::BTreeSet;
-use std::sync::mpsc::{Receiver, SyncSender};
-use std::thread;
-use std::time::Instant;
-
-use mlua::{Lua, StdLib};
-
-use crate::config::RunReport;
-use crate::error::{KernelError, KernelResult};
-use crate::graph::DependencyGraph;
-use crate::util::utc_now_rfc3339_nanos;
-
-#[derive(Debug)]
-pub struct LuaTask {
-    pub graph: DependencyGraph,
-    pub reply: std::sync::mpsc::Sender<KernelResult<RunReport>>,
+use crate::protocol::{self, Header};
+use mlua::{Error, Lua, LuaOptions, StdLib, Value, chunk::ChunkMode};
+pub fn execute(header: Header, source: String) -> Result<(), String> {
+    run(header, source).map_err(|e| e.to_string())
 }
-
-pub fn spawn_lua_worker() -> KernelResult<SyncSender<LuaTask>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<LuaTask>(64);
-
-    thread::Builder::new()
-        .name("kernel-lua-worker".to_string())
-        .spawn(move || {
-            if let Err(err) = lua_worker_loop(rx) {
-                eprintln!("lua worker stopped: {err}");
-            }
-        })
-        .map_err(|err| KernelError::WorkerInit(err.to_string()))?;
-
-    Ok(tx)
-}
-
-fn lua_worker_loop(rx: Receiver<LuaTask>) -> KernelResult<()> {
-    let lua = Lua::new_with(StdLib::ALL_SAFE, mlua::LuaOptions::default())
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    install_lua_host_api(&lua)?;
-
-    let mut previous_modules = BTreeSet::<String>::new();
-
-    for task in rx {
-        let started = Instant::now();
-        let started_wall = utc_now_rfc3339_nanos();
-        let graph = task.graph;
-        let current_modules = graph.modules.keys().cloned().collect::<BTreeSet<_>>();
-        let stale_modules = previous_modules
-            .union(&current_modules)
-            .cloned()
-            .collect::<Vec<_>>();
-        let result = execute_lua_task(&lua, graph, &stale_modules);
-        let finished_wall = utc_now_rfc3339_nanos();
-        let elapsed = started.elapsed();
-
-        match &result {
-            Ok(report) => {
-                eprintln!(
-                    "[kernel:lua] finished {} -> {} in {:?} for {:?}",
-                    started_wall,
-                    finished_wall,
-                    elapsed,
-                    report.entry_path
-                );
-            }
-            Err(err) => {
-                eprintln!(
-                    "[kernel:lua] failed {} -> {} after {:?}: {}",
-                    started_wall,
-                    finished_wall,
-                    elapsed,
-                    err
-                );
-            }
-        }
-
-        previous_modules = current_modules;
-        let _ = task.reply.send(result);
+fn run(header: Header, source: String) -> mlua::Result<()> {
+    let lua = Lua::new_with(
+        StdLib::MATH | StdLib::STRING | StdLib::TABLE | StdLib::UTF8 | StdLib::COROUTINE,
+        LuaOptions::default(),
+    )?;
+    lua.set_memory_limit(header.memory / 2)?;
+    let globals = lua.globals();
+    for key in ["load", "loadfile", "dofile", "collectgarbage", "warn"] {
+        globals.set(key, Value::Nil)?;
     }
-
-    Ok(())
-}
-
-fn execute_lua_task(lua: &Lua, graph: DependencyGraph, stale_modules: &[String]) -> KernelResult<RunReport> {
-    let discovered_modules = graph.discovered_module_names();
-    let language = graph.language;
-    let entry_path = graph.entry_path.clone();
-
-    clear_lua_loaded(lua, stale_modules)?;
-    install_lua_preloaders(lua, &graph)?;
-
-    let source = std::fs::read_to_string(&entry_path).map_err(KernelError::Io)?;
-    let chunk = lua.load(source);
-
-    chunk
-        .set_name(entry_path.to_string_lossy())
+    let string: mlua::Table = globals.get("string")?;
+    string.set("dump", Value::Nil)?;
+    globals.set(
+        "_output",
+        lua.create_function(|_, line: String| protocol::print(&line).map_err(Error::external))?,
+    )?;
+    globals.set(
+        "_log",
+        lua.create_function(|_, (level, msg): (String, String)| {
+            eprintln!("[host:{level}] {msg}");
+            Ok(())
+        })?,
+    )?;
+    globals.set(
+        "_resolve",
+        lua.create_function(|l, name: String| {
+            if name.split('.').any(|p| {
+                p.is_empty()
+                    || !p
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            }) {
+                return Err(Error::runtime("invalid module name"));
+            }
+            let base = name.replace('.', "/");
+            for path in [
+                format!("{base}.lua"),
+                format!("{base}/init.lua"),
+                format!("{base}/__init__.lua"),
+            ] {
+                if let Some(code) = protocol::module(&path).map_err(Error::external)? {
+                    return l
+                        .load(code)
+                        .set_mode(ChunkMode::Text)
+                        .set_name(format!("@{path}"))
+                        .into_function();
+                }
+            }
+            Err(Error::runtime(format!("module not found: {name}")))
+        })?,
+    )?;
+    lua.load(
+        r#"
+        local resolve, output, loaded, loading = _resolve, _output, {}, {}
+        host = {cwd=function() return "." end, log=_log}
+        _resolve, _output, _log = nil, nil, nil
+        function print(...)
+            local args = table.pack(...)
+            for i=1,args.n do args[i]=tostring(args[i]) end
+            output(table.concat(args,"\t",1,args.n).."\n")
+        end
+        local function init(name)
+            return resolve(name)(name)
+        end
+        function require(name)
+            if loaded[name] then return loaded[name] end
+            if loading[name] then error("cyclic require: "..name) end
+            loading[name]=true
+            local ok, value = pcall(init,name)
+            loading[name]=nil
+            if not ok then error(value,2) end
+            if value==nil then value=true end
+            loaded[name]=value
+            return value
+        end
+    "#,
+    )
+    .exec()?;
+    lua.load(source)
+        .set_name(format!("@{}", header.entry))
+        .set_mode(ChunkMode::Text)
         .exec()
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    Ok(RunReport {
-        language,
-        entry_path,
-        discovered_modules,
-    })
-}
-
-fn install_lua_host_api(lua: &Lua) -> KernelResult<()> {
-    let host = lua.create_table().map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    let log = lua
-        .create_function(|_, (level, message): (String, String)| {
-            eprintln!("[host:{level}] {message}");
-            Ok(())
-        })
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    let read_text = lua
-        .create_function(|_, path: String| {
-            std::fs::read_to_string(path).map_err(|err| mlua::Error::external(err.to_string()))
-        })
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    let write_text = lua
-        .create_function(|_, (path, content): (String, String)| {
-            if let Some(parent) = std::path::Path::new(&path).parent() {
-                std::fs::create_dir_all(parent).map_err(|err| mlua::Error::external(err.to_string()))?;
-            }
-            std::fs::write(path, content).map_err(|err| mlua::Error::external(err.to_string()))?;
-            Ok(())
-        })
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    let cwd = lua
-        .create_function(|_, ()| {
-            std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .map_err(|err| mlua::Error::external(err.to_string()))
-        })
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    host.set("log", log).map_err(|err| KernelError::Lua(err.to_string()))?;
-    host.set("read_text", read_text).map_err(|err| KernelError::Lua(err.to_string()))?;
-    host.set("write_text", write_text).map_err(|err| KernelError::Lua(err.to_string()))?;
-    host.set("cwd", cwd).map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    lua.globals()
-        .set("host", host)
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    Ok(())
-}
-
-fn clear_lua_loaded(lua: &Lua, module_names: &[String]) -> KernelResult<()> {
-    let package: mlua::Table = lua
-        .globals()
-        .get("package")
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-    let loaded: mlua::Table = package
-        .get("loaded")
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-    let preload: mlua::Table = package
-        .get("preload")
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    for module in module_names {
-        loaded
-            .set(module.as_str(), mlua::Value::Nil)
-            .map_err(|err| KernelError::Lua(err.to_string()))?;
-        preload
-            .set(module.as_str(), mlua::Value::Nil)
-            .map_err(|err| KernelError::Lua(err.to_string()))?;
-    }
-
-    Ok(())
-}
-
-fn install_lua_preloaders(lua: &Lua, graph: &DependencyGraph) -> KernelResult<()> {
-    let package: mlua::Table = lua
-        .globals()
-        .get("package")
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-    let preload: mlua::Table = package
-        .get("preload")
-        .map_err(|err| KernelError::Lua(err.to_string()))?;
-
-    for (module, path) in &graph.modules {
-        let module_name = module.clone();
-        let file_path = path.clone();
-        let loader = lua
-            .create_function(move |lua, ()| {
-                let source = std::fs::read_to_string(&file_path)
-                    .map_err(|err| mlua::Error::external(err.to_string()))?;
-                let value = lua
-                    .load(source)
-                    .set_name(&module_name)
-                    .eval::<mlua::Value>()?;
-                Ok(value)
-            })
-            .map_err(|err| KernelError::Lua(err.to_string()))?;
-        preload
-            .set(module.as_str(), loader)
-            .map_err(|err| KernelError::Lua(err.to_string()))?;
-    }
-
-    Ok(())
 }
