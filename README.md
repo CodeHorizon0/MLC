@@ -141,7 +141,7 @@ You can share a `Kernel` across threads. MLC has no internal queue. Queue jobs i
 
 Linux uses process resource limits and a seccomp system call allowlist. Windows creates a fresh AppContainer profile and a Job Object for each call. If sandbox setup fails, MLC stops before sending the script.
 
-Keep each project's sources in a separate directory without secrets. Treat script output and error messages as untrusted. For public submissions, run MLC under an unprivileged account inside a separate VM with external network and resource controls. See [SECURITY.md](SECURITY.md) for platform limitations (in Russian).
+Keep each project's sources in a separate directory without secrets. Treat script output and error messages as untrusted. For public submissions, run MLC under an unprivileged account inside a separate VM with external network and resource controls. 
 
 ### Windows startup errors
 
@@ -159,7 +159,6 @@ cargo run --release --locked --example latency
 
 [The benchmark](examples/latency.rs) warms up once per language, then reports p50 and p95 for 50 sequential calls that print `42`. Each sample includes process setup and output collection. On Windows, setup includes creating the AppContainer and copying the runtime. Since the timeout starts after launch, `RunReport.elapsed` can exceed `timeout` even for a successful call.
 
-Run `cargo audit` with `cargo-audit` installed to check Rust dependencies. [CHECKS.md](CHECKS.md) records the release checks and measurements (in Russian).
 
 ## Migrating from 0.2
 
